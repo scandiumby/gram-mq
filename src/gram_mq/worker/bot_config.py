@@ -16,6 +16,7 @@ undifferentiated NotReady; the operator log names the refusing step.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,24 +36,55 @@ logger = logging.getLogger(__name__)
 #: Registry surface the adapter needs: (token_half, pair_nonce) | None.
 FetchHalf = Callable[[str], Awaitable[tuple[str, str] | None]]
 
-#: Entry names logged for the bots dir at most — tens of bots in practice.
+#: Entry names logged for one directory at most — tens of bots in practice.
 DIR_LISTING_LIMIT = 20
 
 
-def describe_bots_dir(bots_dir: Path) -> str:
-    """Entry names of the bots dir, for logs only: an operator without a
+def describe_dir(directory: Path) -> str:
+    """Entry names of a directory, for logs only: an operator without a
     shell sees at once whether the directory this process reads is the one
     the files were put on. Names only, never contents (Constitution III);
     `<empty>` for an empty dir, `unlistable: <Error>` when it cannot be
     read or does not exist."""
     try:
-        names = sorted(entry.name for entry in bots_dir.iterdir())
+        names = sorted(entry.name for entry in directory.iterdir())
     except OSError as exc:
         return f"unlistable: {type(exc).__name__}"
     shown = ", ".join(names[:DIR_LISTING_LIMIT])
     if len(names) > DIR_LISTING_LIMIT:
         shown += f" … (+{len(names) - DIR_LISTING_LIMIT} more)"
     return shown or "<empty>"
+
+
+def describe_storage(path: Path) -> str:
+    """Where `path` is mounted and how big that filesystem is, for logs
+    only: the ancestors of `path` that are mount points, nearest first —
+    an operator without a shell tells a mounted disk (`mounts=/data`) from
+    the image's own directory (`mounts=none`), and spots a nested volume
+    shadowing a folder of the disk (`mounts=/data/bots,/data`)."""
+    try:
+        mounts = [
+            str(ancestor)
+            for ancestor in (path, *path.parents)
+            if str(ancestor) != "/" and os.path.ismount(ancestor)
+        ]
+        vfs = os.statvfs(path)
+    except OSError as exc:
+        return f"unknown: {type(exc).__name__}"
+    shown = ",".join(mounts) or "none"
+    return f"mounts={shown}, fs_total={vfs.f_blocks * vfs.f_frsize >> 30}GiB"
+
+
+def describe_location(path: Path) -> str:
+    """`path` and everything around it an operator without a shell needs
+    when a bot file is not found: the listing of its folder and of the
+    parent, and where the folder is mounted."""
+    folder, parent = path.parent, path.parent.parent
+    return (
+        f"path={path}, dir={describe_dir(folder)},"
+        f" parent={parent} entries=[{describe_dir(parent)}],"
+        f" storage={describe_storage(folder)}"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,7 +141,7 @@ class SplitFileBotConfig:
             return self._not_ready(
                 bot_slug,
                 f"file half unavailable ({explain_unreadable_bot_file(path)}),"
-                f" path={path}, dir={describe_bots_dir(self._bots_dir)}",
+                f" {describe_location(path)}",
             )
         if record.pair_nonce != pair_nonce:
             return self._not_ready(

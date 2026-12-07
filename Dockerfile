@@ -45,7 +45,11 @@ ENV GRAMMQ_API_HOST=0.0.0.0 \
 # snapshots — the non-root user of the systemd deploy has no reliable
 # container twin here; the container boundary provides the isolation.
 RUN mkdir -p /data/bots
-VOLUME /data/bots
+# Deliberately no `VOLUME /data/bots`: where the persistent disk is
+# mounted is the platform's (or the `docker run -v` operator's) decision,
+# usually the whole /data. A declared VOLUME makes Docker-style hosts
+# create an empty anonymous volume at that path on every run, and that
+# volume shadows the disk's own bots/ folder.
 
 EXPOSE 80
 

@@ -27,7 +27,9 @@ from gram_mq.worker.bot_config import (
     NotRegistered,
     Ready,
     SplitFileBotConfig,
-    describe_bots_dir,
+    describe_dir,
+    describe_location,
+    describe_storage,
 )
 
 KEY = os.urandom(32)
@@ -199,15 +201,20 @@ async def test_not_ready_log_names_the_refusing_step(
 
     path.unlink()
     assert await make_config(tmp_path, row).token_for(SLUG) == NotReady()
-    assert refuse() == (
-        f"file half unavailable (file is missing), path={path}, dir=<empty>"
+    missing = refuse()
+    # The location part names the path, its empty folder, the parent and
+    # the mounts; what the parent itself holds depends on the test run.
+    assert missing.startswith(
+        f"file half unavailable (file is missing), path={path}, dir=<empty>,"
+        f" parent={tmp_path.parent} entries=["
     )
+    assert ", storage=mounts=" in missing
 
     path.write_text("garbage\n", encoding="utf-8")
     assert await make_config(tmp_path, row).token_for(SLUG) == NotReady()
-    assert refuse() == (
+    assert refuse().startswith(
         "file half unavailable (file lacks GRAMMQ_BOT_NAME, GRAMMQ_BOT_FILE_HALF,"
-        f" GRAMMQ_BOT_PAIR_NONCE), path={path}, dir={path.name}"
+        f" GRAMMQ_BOT_PAIR_NONCE), path={path}, dir={path.name},"
     )
 
     store_pair(tmp_path, SLUG)  # a new file generation under the old row
@@ -241,31 +248,67 @@ async def test_not_ready_log_names_the_refusing_step(
     assert "s" * 4 not in logged
 
 
-def test_describe_bots_dir_lists_names_only(tmp_path: Path) -> None:
+def test_describe_dir_lists_names_only(tmp_path: Path) -> None:
     check_bots_dir(tmp_path)
-    assert describe_bots_dir(tmp_path) == "<empty>"
+    assert describe_dir(tmp_path) == "<empty>"
     store_pair(tmp_path, SLUG)
     (tmp_path / "notes.txt").write_text("not a bot\n", encoding="utf-8")
-    assert describe_bots_dir(tmp_path) == f".env-{SLUG}, notes.txt"
+    assert describe_dir(tmp_path) == f".env-{SLUG}, notes.txt"
 
 
-def test_describe_bots_dir_names_the_unusable_dir(
+def test_describe_dir_names_the_unusable_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     missing = tmp_path / "nope"
-    assert describe_bots_dir(missing) == "unlistable: FileNotFoundError"
+    assert describe_dir(missing) == "unlistable: FileNotFoundError"
 
     def refuse(self: Path) -> object:
         raise PermissionError("denied")
 
     monkeypatch.setattr(Path, "iterdir", refuse)
-    assert describe_bots_dir(tmp_path) == "unlistable: PermissionError"
+    assert describe_dir(tmp_path) == "unlistable: PermissionError"
 
 
-def test_describe_bots_dir_caps_the_listing(tmp_path: Path) -> None:
+def test_describe_dir_caps_the_listing(tmp_path: Path) -> None:
     for index in range(DIR_LISTING_LIMIT + 5):
         (tmp_path / f"bot-{index:02d}").write_text("x", encoding="utf-8")
-    listing = describe_bots_dir(tmp_path)
+    listing = describe_dir(tmp_path)
     assert listing.endswith(" … (+5 more)")
     assert "bot-19" in listing
     assert "bot-20" not in listing
+
+
+def test_describe_storage_names_mount_points_nearest_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_ismount = os.path.ismount
+
+    def ismount(path: str | os.PathLike[str]) -> bool:
+        # Pretend the test dir itself is a mount point; real answers above.
+        return Path(path) == tmp_path or real_ismount(path)
+
+    monkeypatch.setattr(os.path, "ismount", ismount)
+    storage = describe_storage(tmp_path)
+    assert storage.startswith(f"mounts={tmp_path}")
+    assert ", fs_total=" in storage
+    assert storage.endswith("GiB")
+
+
+def test_describe_storage_reports_an_unusable_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(path: str, *args: object) -> object:
+        raise OSError("gone")
+
+    monkeypatch.setattr(os, "statvfs", refuse)
+    assert describe_storage(tmp_path) == "unknown: OSError"
+
+
+def test_describe_location_shows_folder_parent_and_storage(tmp_path: Path) -> None:
+    folder = tmp_path / "bots"
+    folder.mkdir()
+    path = folder / ".env-1-a-b"
+    location = describe_location(path)
+    assert location.startswith(
+        f"path={path}, dir=<empty>, parent={tmp_path} entries=[bots], storage=mounts="
+    )
