@@ -17,6 +17,9 @@ import time
 from collections.abc import AsyncIterator
 
 import pytest
+from aiogram import Bot
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.methods import SendMessage
 from httpx import ASGITransport, AsyncClient
 
 from gram_mq.api.app import (
@@ -35,6 +38,7 @@ TOKEN = "6789012345:AAE-very-secret-token-value"
 API_KEY = "gmq_test_key"
 DEFAULT_ALLOWED = parse_allowed_methods(DEFAULT_TELEGRAM_PROXY_ALLOWED_METHODS)
 JSON_CT = "application/json"
+URLENCODED_CT = "application/x-www-form-urlencoded"
 
 
 class FakeBotConfig:
@@ -302,6 +306,45 @@ class TestBodyValidation:
         assert b"PNG" in body
         assert body.rstrip().endswith(b"--")
 
+    @pytest.mark.parametrize(
+        "content_type",
+        [URLENCODED_CT, f"{URLENCODED_CT}; charset=utf-8"],
+    )
+    async def test_urlencoded_passes_verbatim(self, content_type: str) -> None:
+        # aiogram's wire format for every call without a file: aiohttp
+        # encodes a fields-only FormData as urlencoded. Nothing is parsed
+        # or re-encoded — header and body reach Telegram byte for byte.
+        caller = FakeMethodCaller()
+        body = "chat_id=42&text=привет".encode()
+        async with make_client(FakeBotConfig(), caller) as client:
+            response = await client.post(
+                proxy_url(method="sendMessage"),
+                content=body,
+                headers={"Content-Type": content_type},
+            )
+        assert response.status_code == 200
+        assert caller.calls == [(TOKEN, "sendMessage", content_type, body)]
+
+    async def test_aiogram_fileless_call_passes_verbatim(self) -> None:
+        # The real producer of these bodies — aiogram's own aiohttp session,
+        # exactly as an external bot puts a text call on the wire.
+        session = AiohttpSession()
+        bot = Bot(token=TOKEN, session=session)
+        wire = session.build_form_data(
+            bot=bot, method=SendMessage(chat_id=42, text="привет")
+        )()
+        body = wire.decode().encode()
+        caller = FakeMethodCaller()
+        async with make_client(FakeBotConfig(), caller) as client:
+            response = await client.post(
+                proxy_url(method="sendMessage"),
+                content=body,
+                headers={"Content-Type": wire.content_type},
+            )
+        await session.close()
+        assert response.status_code == 200
+        assert caller.calls == [(TOKEN, "sendMessage", wire.content_type, body)]
+
 
 class TestPassthrough:
     async def test_success_body_and_content_type_verbatim(self) -> None:
@@ -457,6 +500,11 @@ class TestNoSecretLeaks:
                         proxy_url(method="editMessageText"),
                         json={"text": "cached secret body"},
                     )
+                    await client.post(
+                        proxy_url(method="editMessageText"),
+                        content=b"text=cached+secret+body",
+                        headers={"Content-Type": URLENCODED_CT},
+                    )
             # Policy and token refusals too.
             async with make_client(FakeBotConfig(), FakeMethodCaller()) as client:
                 await client.post(proxy_url(method="getUpdates"), json={})
@@ -470,6 +518,7 @@ class TestNoSecretLeaks:
         assert TOKEN not in logged
         assert API_KEY not in logged
         assert "cached secret body" not in logged
+        assert "cached+secret+body" not in logged
 
     async def test_no_secret_in_any_record_text(
         self, caplog: pytest.LogCaptureFixture

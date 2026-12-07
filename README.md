@@ -8,7 +8,8 @@ call that needs the result *now* goes through
 `POST /api/v1/telegram/{bot_slug}/{method}` — the machine realm
 (`X-API-Key`, same as `POST /api/v1/messages`). The endpoint is a pure
 pipe: the token is reassembled in memory from the split store (feature
-006), the JSON or multipart body travels to Telegram verbatim, and any
+006), the JSON, urlencoded or multipart body travels to Telegram
+verbatim (aiogram sends every file-less call urlencoded), and any
 Telegram answer returns to the caller with its own status and body
 (429 additionally echoes `Retry-After`; Telegram's 401 — a revoked bot
 token — is remapped to 503 so it never collides with our own 401;

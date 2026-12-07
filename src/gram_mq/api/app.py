@@ -364,7 +364,11 @@ def create_app(
             media_base = content_type.split(";", 1)[0].strip().lower()
             is_json = media_base == "application/json" or media_base.endswith("+json")
             is_multipart = media_base == "multipart/form-data"
-            if not is_json and not is_multipart:
+            # aiogram (an aiohttp FormData) puts every file-less call on the
+            # wire as urlencoded and switches to multipart only for uploads;
+            # the Bot API accepts all three, so all three travel as they are.
+            is_urlencoded = media_base == "application/x-www-form-urlencoded"
+            if not is_json and not is_multipart and not is_urlencoded:
                 raise refuse(
                     415, "unsupported_content_type", "unsupported content type"
                 )
@@ -384,7 +388,9 @@ def create_app(
                 boundary = _multipart_boundary(content_type)
                 if boundary is None or not _multipart_well_formed(body, boundary):
                     raise refuse(422, "invalid_request_body", "invalid request body")
-            elif not _json_parseable(body):
+            elif is_json and not _json_parseable(body):
+                # urlencoded has no structure worth checking here — Telegram
+                # diagnoses the fields far better and its 400 travels back.
                 raise refuse(422, "invalid_request_body", "invalid request body")
             # Bodies are never logged, the token never leaves this frame
             # (Constitution III, FR-009).

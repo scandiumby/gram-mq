@@ -23,11 +23,23 @@ Content-Type: application/json
 {}
 ```
 
+То же самое в формате aiogram — так библиотека шлёт каждый вызов без
+файлов (с файлами — `multipart/form-data`):
+
+```http
+POST /api/v1/telegram/6789-arrakis-melange/sendMessage HTTP/1.1
+X-API-Key: gmq_<43-char-base64url>
+Content-Type: application/x-www-form-urlencoded
+
+chat_id=42&text=%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82
+```
+
 - `bot_slug` — зарегистрированный бот (иначе 404);
 - `method` — имя метода Bot API (`^[A-Za-z]{1,64}$`; иначе 404);
-- тело — параметры метода в JSON **или** `multipart/form-data` для
-  загрузки новых файлов (InputFile-параметры); оба формата проходят
-  Telegram'у как есть, без перекодирования;
+- тело — параметры метода в JSON, `application/x-www-form-urlencoded`
+  **или** `multipart/form-data` для загрузки новых файлов
+  (InputFile-параметры); все три формата проходят Telegram'у как есть,
+  без перекодирования;
 - `Content-Length`/фактический размер тела — до 50 МБ
   (GRAMMQ_TELEGRAM_PROXY_MAX_BODY_BYTES; 50 МБ — собственный потолок
   загрузок Bot API);
@@ -55,8 +67,8 @@ Content-Type: application/json
 | 403 | метод в запретном списке ИЛИ не входит в разрешённый перечень — неразличимо |
 | 404 | бот не зарегистрирован; также некорректный формат `bot_slug`/`method` |
 | 413 | тело больше лимита (проверка до чтения по Content-Length и после) |
-| 415 | Content-Type не `application/json` и не `multipart/form-data` |
-| 422 | тело объявлено JSON, но не парсится; multipart без структурных границ |
+| 415 | Content-Type не `application/json`, не `application/x-www-form-urlencoded` и не `multipart/form-data` |
+| 422 | тело объявлено JSON, но не парсится; multipart без структурных границ (у urlencoded проверки нет) |
 | 502 | сеть до Telegram (нет ответа) |
 | 503 | токен бота не готов (halves недоступны/не расшифровываются) |
 | 504 | таймаут вызова (GRAMMQ_TELEGRAM_PROXY_TIMEOUT_SECONDS, дефолт 30 c) |
