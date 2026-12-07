@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from pydantic import SecretStr
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from uvicorn import run as uvicorn_run
@@ -34,7 +35,7 @@ from gram_mq.models.api_keys import ApiKey
 from gram_mq.settings import get_settings
 from gram_mq.token_store import TokenFormatError, parse_master_key
 from gram_mq.webhook_store import parse_webhook_master_key
-from gram_mq.worker.bot_config import SplitFileBotConfig
+from gram_mq.worker.bot_config import SplitFileBotConfig, describe_bots_dir
 
 logger = logging.getLogger("gram_mq.api")
 
@@ -54,6 +55,15 @@ async def db_activate(
     except IntegrityError:
         return False
     return True
+
+
+def _key_state(setting: SecretStr | None, parsed: bytes | None) -> str:
+    """`unset` / `invalid` / `ok` for a master key setting — the one place
+    the two are told apart, and only as a word: the value itself never
+    reaches a log (Constitution III)."""
+    if setting is None:
+        return "unset"
+    return "ok" if parsed is not None else "invalid"
 
 
 def build_default_app() -> object:
@@ -97,6 +107,19 @@ def build_default_app() -> object:
     bots_dir = Path(settings.bots_dir)
     registry = SqlAlchemyBotRegistry(session_factory)
     master_key = parse_master_key(settings.token_master_key)
+    # One startup line with what this process actually uses: the bots
+    # directory as this process sees it (names only) and whether both
+    # master keys parsed. One directory read at startup; `unlistable` or
+    # `<empty>` on a volume that should hold bot files is the first thing
+    # an operator needs to see.
+    logger.info(
+        "api starting bots_dir=%s entries=[%s] token_master_key=%s"
+        " webhook_master_key=%s",
+        bots_dir,
+        describe_bots_dir(bots_dir),
+        _key_state(settings.token_master_key, master_key),
+        _key_state(settings.webhook_master_key, webhook_master_key),
+    )
 
     async def provision(name: str, token: str) -> ProvisionOutcome:
         if master_key is None:

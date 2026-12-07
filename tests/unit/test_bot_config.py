@@ -6,8 +6,11 @@ missing row, NotReady for every unreadable-halves condition.
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
+
+import pytest
 
 from gram_mq.token_store import (
     bot_file_path,
@@ -19,10 +22,12 @@ from gram_mq.token_store import (
     write_bot_file,
 )
 from gram_mq.worker.bot_config import (
+    DIR_LISTING_LIMIT,
     NotReady,
     NotRegistered,
     Ready,
     SplitFileBotConfig,
+    describe_bots_dir,
 )
 
 KEY = os.urandom(32)
@@ -146,3 +151,121 @@ async def test_damaged_file_is_not_ready(tmp_path: Path) -> None:
     row = store_pair(tmp_path, SLUG)
     bot_file_path(tmp_path, SLUG).write_text("garbage\n", encoding="utf-8")
     assert await make_config(tmp_path, row).token_for(SLUG) == NotReady()
+
+
+async def test_not_ready_log_names_the_refusing_step(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The caller always sees the same NotReady; each lookup logs one line
+    # naming the step that refused.
+    check_bots_dir(tmp_path)
+    row = store_pair(tmp_path, SLUG)
+    path = bot_file_path(tmp_path, SLUG)
+    nonce = bytes.fromhex(row[1])
+    file_plain, db_plain = split_token(*validate_token_format(TOKEN))
+    caplog.set_level(logging.WARNING, logger="gram_mq.worker.bot_config")
+    seen: list[str] = []
+    prefix = f"bot not ready bot={SLUG}: "
+
+    def restore_file() -> None:
+        # The file generation that matches `row` again.
+        write_bot_file(
+            path,
+            name="Test",
+            file_blob=encrypt_half(KEY, nonce, file_plain),
+            pair_nonce=row[1],
+        )
+
+    def refuse() -> str:
+        records = [
+            record
+            for record in caplog.records
+            if record.name == "gram_mq.worker.bot_config"
+        ]
+        assert len(records) == 1
+        message = records[0].getMessage()
+        seen.append(message)
+        caplog.clear()
+        assert message.startswith(prefix)
+        return message.removeprefix(prefix)
+
+    assert await make_config(tmp_path, ("", "")).token_for(SLUG) == NotReady()
+    assert refuse() == "registry row has empty token halves"
+
+    assert (
+        await make_config(tmp_path, row, master_key=None).token_for(SLUG) == NotReady()
+    )
+    assert refuse() == "no master key (GRAMMQ_TOKEN_MASTER_KEY unset or invalid)"
+
+    path.unlink()
+    assert await make_config(tmp_path, row).token_for(SLUG) == NotReady()
+    assert refuse() == (
+        f"file half unavailable (file is missing), path={path}, dir=<empty>"
+    )
+
+    path.write_text("garbage\n", encoding="utf-8")
+    assert await make_config(tmp_path, row).token_for(SLUG) == NotReady()
+    assert refuse() == (
+        "file half unavailable (file lacks GRAMMQ_BOT_NAME, GRAMMQ_BOT_FILE_HALF,"
+        f" GRAMMQ_BOT_PAIR_NONCE), path={path}, dir={path.name}"
+    )
+
+    store_pair(tmp_path, SLUG)  # a new file generation under the old row
+    assert await make_config(tmp_path, row).token_for(SLUG) == NotReady()
+    assert refuse() == "pair nonce differs between file and registry row"
+
+    restore_file()
+    assert (
+        await make_config(tmp_path, row, master_key=OTHER_KEY).token_for(SLUG)
+        == NotReady()
+    )
+    assert refuse() == "file half does not decrypt under the current master key"
+
+    foreign_row = (encrypt_half(OTHER_KEY, nonce, db_plain), row[1])
+    assert await make_config(tmp_path, foreign_row).token_for(SLUG) == NotReady()
+    assert refuse() == "table half does not decrypt under the current master key"
+
+    write_bot_file(
+        path,
+        name="Test",
+        file_blob=encrypt_half(KEY, nonce, "abc:def"),
+        pair_nonce=row[1],
+    )
+    bad_shape_row = (encrypt_half(KEY, nonce, "zzzz"), row[1])
+    assert await make_config(tmp_path, bad_shape_row).token_for(SLUG) == NotReady()
+    assert refuse() == "reassembled token has an invalid format"
+
+    # Constitution III: neither half of the token reaches the log.
+    logged = "\n".join(seen)
+    assert TOKEN not in logged
+    assert "s" * 4 not in logged
+
+
+def test_describe_bots_dir_lists_names_only(tmp_path: Path) -> None:
+    check_bots_dir(tmp_path)
+    assert describe_bots_dir(tmp_path) == "<empty>"
+    store_pair(tmp_path, SLUG)
+    (tmp_path / "notes.txt").write_text("not a bot\n", encoding="utf-8")
+    assert describe_bots_dir(tmp_path) == f".env-{SLUG}, notes.txt"
+
+
+def test_describe_bots_dir_names_the_unusable_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = tmp_path / "nope"
+    assert describe_bots_dir(missing) == "unlistable: FileNotFoundError"
+
+    def refuse(self: Path) -> object:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "iterdir", refuse)
+    assert describe_bots_dir(tmp_path) == "unlistable: PermissionError"
+
+
+def test_describe_bots_dir_caps_the_listing(tmp_path: Path) -> None:
+    for index in range(DIR_LISTING_LIMIT + 5):
+        (tmp_path / f"bot-{index:02d}").write_text("x", encoding="utf-8")
+    listing = describe_bots_dir(tmp_path)
+    assert listing.endswith(" … (+5 more)")
+    assert "bot-19" in listing
+    assert "bot-20" not in listing

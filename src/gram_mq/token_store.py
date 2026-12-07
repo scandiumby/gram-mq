@@ -35,6 +35,9 @@ AEAD_NONCE_BYTES = 12
 PAIR_NONCE_BYTES = 8
 MASTER_KEY_HEX_LENGTH = 64
 
+#: What `explain_unreadable_bot_file` answers for a file the reader accepts.
+FILE_IS_READABLE = "file is readable"
+
 
 class TokenFormatError(ValueError):
     """Invalid `{id}:{secret}` shape; the message never quotes the token."""
@@ -151,32 +154,56 @@ def write_bot_file(path: Path, *, name: str, file_blob: str, pair_nonce: str) ->
         raise
 
 
-def read_bot_file(path: Path) -> BotFileRecord | None:
-    """Parse the encrypted format; None when missing, unreadable, damaged,
-    or in the removed plaintext format (`GRAMMQ_BOT_TOKEN` is simply not a
-    recognized key here — FR-014: the legacy branch must stay dead)."""
+def _scan_bot_file(path: Path) -> BotFileRecord | str:
+    """The parsed record, or the reason category the file was refused for
+    (see `explain_unreadable_bot_file`) — one scan behind both readers."""
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError:
-        return None
+    except FileNotFoundError:
+        return "file is missing"
+    except OSError as exc:
+        return f"file is unreadable: {type(exc).__name__}"
     values: dict[str, str] = {}
     for line in text.splitlines():
         key, sep, value = line.partition("=")
         if sep:
             values[key.strip()] = value.strip()
-    name = values.get(NAME_KEY, "")
-    file_blob = values.get(FILE_HALF_KEY, "")
-    pair_nonce = values.get(PAIR_NONCE_KEY, "")
-    if not name or not file_blob or not pair_nonce:
-        return None
+    absent = [
+        key for key in (NAME_KEY, FILE_HALF_KEY, PAIR_NONCE_KEY) if not values.get(key)
+    ]
+    if absent:
+        return "file lacks " + ", ".join(absent)
     try:
-        bytes.fromhex(file_blob)
-        nonce = bytes.fromhex(pair_nonce)
+        bytes.fromhex(values[FILE_HALF_KEY])
     except ValueError:
-        return None
+        return f"{FILE_HALF_KEY} is not hex"
+    try:
+        nonce = bytes.fromhex(values[PAIR_NONCE_KEY])
+    except ValueError:
+        return f"{PAIR_NONCE_KEY} is not hex"
     if len(nonce) != PAIR_NONCE_BYTES:
-        return None
-    return BotFileRecord(name=name, file_blob=file_blob, pair_nonce=pair_nonce)
+        return f"{PAIR_NONCE_KEY} is not {PAIR_NONCE_BYTES} bytes"
+    return BotFileRecord(
+        name=values[NAME_KEY],
+        file_blob=values[FILE_HALF_KEY],
+        pair_nonce=values[PAIR_NONCE_KEY],
+    )
+
+
+def read_bot_file(path: Path) -> BotFileRecord | None:
+    """Parse the encrypted format; None when missing, unreadable, damaged,
+    or in the removed plaintext format (`GRAMMQ_BOT_TOKEN` is simply not a
+    recognized key here — FR-014: the legacy branch must stay dead)."""
+    scan = _scan_bot_file(path)
+    return scan if isinstance(scan, BotFileRecord) else None
+
+
+def explain_unreadable_bot_file(path: Path) -> str:
+    """Why `read_bot_file` refuses this path: a category for the operator
+    log, never file contents (Constitution III). Meant for the failure
+    path only — a readable file answers `FILE_IS_READABLE`."""
+    scan = _scan_bot_file(path)
+    return scan if isinstance(scan, str) else FILE_IS_READABLE
 
 
 def file_permissions(path: Path) -> int:

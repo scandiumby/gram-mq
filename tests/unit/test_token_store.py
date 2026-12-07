@@ -14,12 +14,14 @@ from pydantic import SecretStr
 
 from gram_mq.token_store import (
     AEAD_NONCE_BYTES,
+    FILE_IS_READABLE,
     BotsDirError,
     TokenFormatError,
     bot_file_path,
     check_bots_dir,
     decrypt_half,
     encrypt_half,
+    explain_unreadable_bot_file,
     file_permissions,
     make_pair_nonce,
     parse_master_key,
@@ -32,6 +34,7 @@ from gram_mq.token_store import (
 KEY = os.urandom(32)
 AAD = make_pair_nonce()
 TOKEN = "123456789:AAF" + "x" * 30  # id:secret, secret >= 4 chars
+SHORT_NONCE = "ab" * 7  # hex, but 7 bytes instead of 8
 
 
 def master(hex_key: str) -> SecretStr:
@@ -179,6 +182,74 @@ class TestBotFile:
         assert record is not None
         assert record.name == "Test Bot"
         assert not list(tmp_path.glob(".*.tmp"))
+
+
+class TestExplainUnreadableBotFile:
+    """The failure-path twin of `read_bot_file`: the same verdict, plus
+    the category an operator can act on."""
+
+    def test_readable_file_says_so(self, tmp_path: Path) -> None:
+        path = bot_file_path(tmp_path, "1234-a-b")
+        write_bot_file(
+            path,
+            name="Test Bot",
+            file_blob=encrypt_half(KEY, AAD, "1234:abcd"),
+            pair_nonce=AAD.hex(),
+        )
+        assert explain_unreadable_bot_file(path) == FILE_IS_READABLE
+
+    def test_missing_file(self, tmp_path: Path) -> None:
+        path = bot_file_path(tmp_path, "nope")
+        assert explain_unreadable_bot_file(path) == "file is missing"
+
+    def test_unreadable_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def refuse(self: Path, *args: object, **kwargs: object) -> str:
+            raise PermissionError("denied")
+
+        monkeypatch.setattr(Path, "read_text", refuse)
+        path = bot_file_path(tmp_path, "1234-a-b")
+        assert (
+            explain_unreadable_bot_file(path) == "file is unreadable: PermissionError"
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "GRAMMQ_BOT_TOKEN=1234:abcdef\nGRAMMQ_BOT_NAME=Old\n",
+                "file lacks GRAMMQ_BOT_FILE_HALF, GRAMMQ_BOT_PAIR_NONCE",
+            ),
+            (
+                "garbage\n",
+                "file lacks GRAMMQ_BOT_NAME, GRAMMQ_BOT_FILE_HALF,"
+                " GRAMMQ_BOT_PAIR_NONCE",
+            ),
+            (
+                "GRAMMQ_BOT_NAME=T\nGRAMMQ_BOT_FILE_HALF=zz\n"
+                "GRAMMQ_BOT_PAIR_NONCE=00\n",
+                "GRAMMQ_BOT_FILE_HALF is not hex",
+            ),
+            (
+                "GRAMMQ_BOT_NAME=T\nGRAMMQ_BOT_FILE_HALF=00\n"
+                "GRAMMQ_BOT_PAIR_NONCE=zz\n",
+                "GRAMMQ_BOT_PAIR_NONCE is not hex",
+            ),
+            (
+                "GRAMMQ_BOT_NAME=T\nGRAMMQ_BOT_FILE_HALF=00\n"
+                f"GRAMMQ_BOT_PAIR_NONCE={SHORT_NONCE}\n",
+                "GRAMMQ_BOT_PAIR_NONCE is not 8 bytes",
+            ),
+        ],
+    )
+    def test_damaged_contents(self, tmp_path: Path, text: str, expected: str) -> None:
+        # Whatever the reader refuses, the explainer names — and the two
+        # never disagree.
+        path = bot_file_path(tmp_path, "1234-bad")
+        path.write_text(text, encoding="utf-8")
+        assert read_bot_file(path) is None
+        assert explain_unreadable_bot_file(path) == expected
 
 
 class TestBotsDir:

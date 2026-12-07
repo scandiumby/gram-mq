@@ -9,11 +9,13 @@ tells the runner why a bot cannot send: a missing registry row is
 permanent (revoked or unknown — US3 dead-letters immediately), anything
 else (no file, NULL halves, missing master key, tamper, generation
 mismatch) is retryable — the halves may reappear. The plaintext token
-exists only in the adapter's return value, in memory.
+exists only in the adapter's return value, in memory. The caller sees one
+undifferentiated NotReady; the operator log names the refusing step.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,12 +25,34 @@ from gram_mq.token_store import (
     TokenFormatError,
     bot_file_path,
     decrypt_half,
+    explain_unreadable_bot_file,
     read_bot_file,
     validate_token_format,
 )
 
+logger = logging.getLogger(__name__)
+
 #: Registry surface the adapter needs: (token_half, pair_nonce) | None.
 FetchHalf = Callable[[str], Awaitable[tuple[str, str] | None]]
+
+#: Entry names logged for the bots dir at most — tens of bots in practice.
+DIR_LISTING_LIMIT = 20
+
+
+def describe_bots_dir(bots_dir: Path) -> str:
+    """Entry names of the bots dir, for logs only: an operator without a
+    shell sees at once whether the directory this process reads is the one
+    the files were put on. Names only, never contents (Constitution III);
+    `<empty>` for an empty dir, `unlistable: <Error>` when it cannot be
+    read or does not exist."""
+    try:
+        names = sorted(entry.name for entry in bots_dir.iterdir())
+    except OSError as exc:
+        return f"unlistable: {type(exc).__name__}"
+    shown = ", ".join(names[:DIR_LISTING_LIMIT])
+    if len(names) > DIR_LISTING_LIMIT:
+        shown += f" … (+{len(names) - DIR_LISTING_LIMIT} more)"
+    return shown or "<empty>"
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,18 +97,44 @@ class SplitFileBotConfig:
             return NotRegistered()
         token_half, pair_nonce = row
         key = self._master_key
-        if key is None or not token_half or not pair_nonce:
-            return NotReady()
-        record = read_bot_file(bot_file_path(self._bots_dir, bot_slug))
-        if record is None or record.pair_nonce != pair_nonce:
-            return NotReady()
+        if key is None:
+            return self._not_ready(
+                bot_slug, "no master key (GRAMMQ_TOKEN_MASTER_KEY unset or invalid)"
+            )
+        if not token_half or not pair_nonce:
+            return self._not_ready(bot_slug, "registry row has empty token halves")
+        path = bot_file_path(self._bots_dir, bot_slug)
+        record = read_bot_file(path)
+        if record is None:
+            return self._not_ready(
+                bot_slug,
+                f"file half unavailable ({explain_unreadable_bot_file(path)}),"
+                f" path={path}, dir={describe_bots_dir(self._bots_dir)}",
+            )
+        if record.pair_nonce != pair_nonce:
+            return self._not_ready(
+                bot_slug, "pair nonce differs between file and registry row"
+            )
         aad = bytes.fromhex(pair_nonce)
         file_plain = decrypt_half(key, aad, record.file_blob)
+        if file_plain is None:
+            return self._not_ready(
+                bot_slug, "file half does not decrypt under the current master key"
+            )
         db_plain = decrypt_half(key, aad, token_half)
-        if file_plain is None or db_plain is None:
-            return NotReady()
+        if db_plain is None:
+            return self._not_ready(
+                bot_slug, "table half does not decrypt under the current master key"
+            )
         try:
             token_id, secret = validate_token_format(f"{file_plain}{db_plain}")
         except TokenFormatError:
-            return NotReady()
+            return self._not_ready(bot_slug, "reassembled token has an invalid format")
         return Ready(f"{token_id}:{secret}")
+
+    def _not_ready(self, bot_slug: str, reason: str) -> NotReady:
+        """The caller gets the usual undifferentiated NotReady; the operator
+        log learns which step refused — slug and reason only, never a half,
+        a blob, or the key (Constitution III)."""
+        logger.warning("bot not ready bot=%s: %s", bot_slug, reason)
+        return NotReady()
